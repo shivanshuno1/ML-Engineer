@@ -1,0 +1,16 @@
+streamlit>=1.40
+langgraph>=0.4
+langchain-core
+langchain-google-genai   # Gemini (set GOOGLE_API_KEY)
+langchain-anthropic       # optional
+
+langchain-openai      # optional alternative (set OPENAI_API_KEY)
+pandas
+numpy
+scikit-learn
+scipy
+matplotlib
+seaborn
+openpyxl
+ydata-profiling; python_version < "3.13"   # skipped automatically on Python 3.13+
+pytest
