@@ -17,7 +17,7 @@ except Exception:
 from agents import MODEL_SPECS, TUNE, build_graph  # noqa: E402
 
 st.set_page_config(page_title="Multi-Agent AutoML", layout="wide")
-st.title("🤖 Multi-Agent AutoML (LangGraph + Streamlit)")
+st.title("🤖 ML ENGINEER ")
 
 
 @st.cache_resource
