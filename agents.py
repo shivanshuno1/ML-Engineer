@@ -33,6 +33,9 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from sklearn.base import clone
+from sklearn.cluster import DBSCAN, AgglomerativeClustering, KMeans
+from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
+from sklearn.neighbors import NearestNeighbors
 from sklearn.decomposition import PCA
 from sklearn.ensemble import (GradientBoostingClassifier, GradientBoostingRegressor,
                               RandomForestClassifier, RandomForestRegressor)
@@ -392,7 +395,8 @@ def safe(c): return re.sub(r"\W+", "_", str(c))[:40]
 
 def save_stage(tr, te, out, name):
     tr.to_pickle(f"{out}/{name}_train.pkl"); te.to_pickle(f"{out}/{name}_test.pkl")
-    pd.concat([tr.assign(_split="train"), te.assign(_split="test")]).to_csv(f"{out}/{name}.csv", index=False)
+    both = tr if tr.index.equals(te.index) else pd.concat([tr.assign(_split="train"), te.assign(_split="test")])
+    both.to_csv(f"{out}/{name}.csv", index=False)
     return f"{out}/{name}_train.pkl", f"{out}/{name}_test.pkl", f"{out}/{name}.csv"
 
 
@@ -422,6 +426,10 @@ def outlier_frac(s):
         return 0.0
     q1, q3 = s.quantile([.25, .75]); i = q3 - q1
     return float(((s < q1 - 1.5 * i) | (s > q3 + 1.5 * i)).mean())
+
+
+def features(df, t):
+    return df.drop(columns=[t]) if t else df
 
 
 def infer_task(df, target, pref="Auto"):
@@ -567,13 +575,17 @@ def context_agent(s: S):
             conv = pd.to_numeric(df[c], errors="coerce")
             if conv.notna().sum() == df[c].notna().sum():
                 df[c] = conv
-    df = df.dropna(subset=[t])
+    if t:
+        df = df.dropna(subset=[t])
     id_cols = detect_id_columns(df, t)
     if id_cols:
         df = df.drop(columns=id_cols)
-    task = infer_task(df, t, s.get("task_pref", "Auto"))
+    task = infer_task(df, t, s.get("task_pref", "Auto")) if t else "clustering"
     strat = df[t] if task == "classification" and df[t].value_counts().min() >= 2 else None
-    tr, te = train_test_split(df, test_size=float(s.get("test_size", 0.2)), random_state=42, stratify=strat)
+    if t:
+        tr, te = train_test_split(df, test_size=float(s.get("test_size", 0.2)), random_state=42, stratify=strat)
+    else:
+        tr, te = df, df      # clustering uses every row; there is no held-out score
     raw_tr, raw_te = f"{out}/raw_train.pkl", f"{out}/raw_test.pkl"
     tr.to_pickle(raw_tr); te.to_pickle(raw_te)
     imb, imb_txt = 1.0, ""
@@ -582,8 +594,9 @@ def context_agent(s: S):
     if task == "classification":
         vc = tr[t].value_counts(); imb = float(vc.max() / vc.min())
         imb_txt = f"\n\nClass balance (train): {dict(vc)} → imbalance ratio **{imb:.1f}**" + (" ⚠ imbalanced" if imb >= 2.5 else "")
+    goal = f"Target `{t}` → **{task}**." if t else "No target → **clustering**."
     fb = (f"**Your description:** {s.get('user_text') or '(none given)'}\n\n"
-          f"{len(df)} rows × {df.shape[1]} columns. Target `{t}` → **{task}**.")
+          f"{len(df)} rows × {df.shape[1]} columns. {goal}")
     prompt = (f"You are a data-science context agent. User description:\n\"{s.get('user_text')}\"\n\n"
               f"Columns/dtypes:\n{df.dtypes.astype(str).to_string()}\nTarget: {t} (task: {task}).\n"
               "In <=120 words: what the data represents, likely pitfalls (leakage, ID columns, imbalance).")
@@ -592,6 +605,8 @@ def context_agent(s: S):
     split_note = (f"\n\n🔒 **Leak-free protocol:** data split first → **{len(tr)} train / {len(te)} test** rows. "
                   "Every imputation value, outlier bound, scaler, encoder and PCA is fitted on the training split only; "
                   "the test split is only ever *transformed*.")
+    if not t:
+        split_note = f"\n\n**Unsupervised run:** all {len(df)} rows are used; there is no train/test split."
     recipe = {"rows": {"dup": False, "cc": False, "drop_cols": [], "removal": {}, "params": {}},
               "params": {"iqr_k": 1.5, "z_thresh": 3.0, "win_pct": 0.05},
               "impute": {}, "cap": {}, "scale": {}, "reduce": {"method": "None"}}
@@ -710,9 +725,12 @@ def preprocess_agent(s: S):
     recipe = dict(s["recipe"]); recipe.update(rows=rows, params=params, impute=impute, cap=cap)
 
     tr_f = filter_rows(raw_tr, t, rows)                                  # train rows only
-    pre = Pipeline([("impute", Imputer(impute)), ("outliers", OutlierTreater(cap, **params))]).fit(tr_f.drop(columns=[t]))
-    tr_o, te_o = pre.transform(tr_f.drop(columns=[t])), pre.transform(raw_te.drop(columns=[t]))
-    tr_o[t], te_o[t] = tr_f[t], raw_te[t]
+    pre = Pipeline([("impute", Imputer(impute)), ("outliers", OutlierTreater(cap, **params))]).fit(features(tr_f, t))
+    if not t:
+        raw_te = tr_f
+    tr_o, te_o = pre.transform(features(tr_f, t)), pre.transform(features(raw_te, t))
+    if t:
+        tr_o[t], te_o[t] = tr_f[t], raw_te[t]
     f_path = f"{out}/train_f.pkl"; tr_f.to_pickle(f_path)
     ptr, pte, csv = save_stage(tr_o, te_o, out, "preprocessed")
 
@@ -780,9 +798,10 @@ def feature_scaling(s: S):
     ans = interrupt({"kind": "scale", "plan": plan, "options": SCALER_OPTS})
     tr, te = rd(s["train_path"]), rd(s["test_path"])
     methods = {c: m for c, m in ans.items() if m != "None"}
-    sc = ScalerStep(methods).fit(tr.drop(columns=[t]))                    # fit on train only
-    tr_s, te_s = sc.transform(tr.drop(columns=[t])), sc.transform(te.drop(columns=[t]))
-    tr_s[t], te_s[t] = tr[t], te[t]
+    sc = ScalerStep(methods).fit(features(tr, t))                    # fit on train only
+    tr_s, te_s = sc.transform(features(tr, t)), sc.transform(features(te, t))
+    if t:
+        tr_s[t], te_s[t] = tr[t], te[t]
     recipe = dict(s["recipe"]); recipe["scale"] = methods
     ptr, pte, csv = save_stage(tr_s, te_s, out, "scaled")
     cols = (list(methods) + [c for c in num_cols(tr, [t]) if c not in methods])[:2]
@@ -1230,6 +1249,89 @@ def model_train(s: S):
     return {"reports": [head] + reports}
 
 
+# ───────────────────────── unsupervised: clustering ─────────────────────────
+CLUSTER_ALGOS = ["KMeans", "Agglomerative", "DBSCAN"]
+
+
+def cluster_ask(s: S):
+    ans = interrupt({"kind": "cluster", "algorithms": CLUSTER_ALGOS})
+    return {"model_choice": ans}
+
+
+def cluster_train(s: S):
+    out, ch = s["run_dir"], s["model_choice"]
+    raw = rd(s["train_f_path"])                                # original units, for cluster profiles
+    X = OneHot(drop_first=False).fit_transform(rd(s["train_path"]))
+    X = X.loc[:, X.nunique() > 1]
+    if X.shape[1] == 0 or len(X) < 4:
+        raise ValueError("Clustering needs at least 4 rows and one column that varies.")
+    Z = StandardScaler().fit_transform(X) if ch.get("standardize", True) else X.values.astype(float)
+    if np.isnan(Z).any():
+        raise ValueError("Missing values remain. Choose an imputation method instead of 'leave as is'.")
+    if ch.get("pca") and Z.shape[1] > 2:
+        Z = PCA(n_components=0.95, svd_solver="full").fit_transform(Z)
+
+    def score(lab):
+        keep = lab != -1                                       # DBSCAN noise is not a cluster
+        k = len(set(lab[keep]))
+        if k < 2 or k >= keep.sum():
+            return None
+        A, l = Z[keep], lab[keep]
+        return (k, float(silhouette_score(A, l, sample_size=min(len(l), 5000), random_state=0)),
+                float(davies_bouldin_score(A, l)), float(calinski_harabasz_score(A, l)))
+
+    runs, notes = [], []
+    ks = range(2, min(int(ch.get("max_k", 8)), len(Z) - 1) + 1)
+    for name in ch["selected"]:
+        if name == "KMeans":
+            runs += [(name, f"k={k}", KMeans(k, n_init=10, random_state=0).fit_predict(Z)) for k in ks]
+        elif name == "Agglomerative":
+            if len(Z) > 10000:
+                notes.append("Agglomerative skipped: it needs too much memory above 10,000 rows.")
+                continue
+            runs += [(name, f"k={k}", AgglomerativeClustering(k).fit_predict(Z)) for k in ks]
+        else:
+            m = int(ch.get("min_samples", 5))
+            d = NearestNeighbors(n_neighbors=min(m, len(Z))).fit(Z).kneighbors(Z)[0][:, -1]
+            eps = float(ch.get("eps", 0)) or float(np.quantile(d, 0.9)) or 0.5
+            runs.append((name, f"eps={eps:.3g}, min_samples={m}", DBSCAN(eps=eps, min_samples=m).fit_predict(Z)))
+    rows, labels = [], []
+    for name, setting, lab in runs:
+        sc = score(lab)
+        if sc:
+            rows.append({"model": name, "setting": setting, "clusters": sc[0], "silhouette": round(sc[1], 4),
+                         "davies_bouldin": round(sc[2], 4), "calinski_harabasz": round(sc[3], 1),
+                         "noise_rows": int((lab == -1).sum())})
+            labels.append(lab)
+    if not rows:
+        return {"reports": [report("Clustering Agent", "Leaderboard & export",
+                "No run produced at least 2 clusters. Try KMeans, or change the DBSCAN settings. " + " ".join(notes))]}
+    res = pd.DataFrame(rows).sort_values("silhouette", ascending=False)
+    best, lab = res.iloc[0], labels[res.index[0]]
+
+    P = PCA(2).fit_transform(Z) if Z.shape[1] >= 2 else np.c_[Z, np.zeros(len(Z))]
+    fig, ax = plt.subplots(figsize=(7, 5.5))
+    sc = ax.scatter(P[:, 0], P[:, 1], c=lab, cmap="viridis", s=14)
+    ax.set_title(f"{best['model']} ({best['setting']}) - 2D view"); fig.colorbar(sc, ax=ax, label="cluster (-1 = noise)")
+    img = save_fig(fig, f"{out}/clusters.png")
+
+    labelled = raw.assign(cluster=lab)
+    csv = save_table(labelled, f"{out}/clustered.csv")
+    g = labelled.groupby("cluster")
+    prof = g.size().to_frame("rows")
+    nums = [c for c in num_cols(raw) if c != "cluster"]
+    if nums:
+        prof = prof.join(g[nums].mean().round(3))
+    for c in [c for c in raw.columns if c not in nums]:
+        prof[f"{c} (most common)"] = g[c].agg(lambda v: v.mode().iloc[0] if len(v.mode()) else None)
+    txt = (f"Best by silhouette: **{best['model']}** ({best['setting']}), {best['clusters']} clusters, silhouette {best['silhouette']}. "
+           "Silhouette ranges from -1 to 1, higher is better; check the cluster profiles make sense too. " + " ".join(notes))
+    return {"reports": [report("Clustering Agent", "Leaderboard & export", txt, [img],
+                               [("Model comparison", save_table(res, f"{out}/leaderboard.csv")),
+                                ("Cluster profiles", save_table(prof.reset_index(), f"{out}/profiles.csv"))],
+                               [("⬇ Download data with cluster labels (CSV)", csv)])]}
+
+
 # ───────────────────────── graph ─────────────────────────
 def build_graph():
     g = StateGraph(S)
@@ -1239,7 +1341,14 @@ def build_graph():
     for n, f in order:
         g.add_node(n, f)
     g.add_edge(START, order[0][0])
+    g.add_node("cluster_ask", cluster_ask)
+    g.add_node("cluster_train", cluster_train)
     for (a, _), (b, _) in zip(order, order[1:]):
-        g.add_edge(a, b)
+        if a != "feat_scale":
+            g.add_edge(a, b)
+    g.add_conditional_edges("feat_scale", lambda s: "cluster_ask" if s["task"] == "clustering" else "feat_select",
+                            ["cluster_ask", "feat_select"])
+    g.add_edge("cluster_ask", "cluster_train")
+    g.add_edge("cluster_train", END)
     g.add_edge(order[-1][0], END)
     return g.compile(checkpointer=MemorySaver())

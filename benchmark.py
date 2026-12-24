@@ -32,6 +32,8 @@ def run_pipeline(df, target, text="", test_size=0.2, task_pref="Auto", select="N
             r = {c: i["recommended"] for c, i in p["plan"].items()}
         elif k == "select":
             r = {"method": select, "variance": 0.95, "k": 5, "threshold": 0.0}
+        elif k == "cluster":
+            r = {"selected": models or p["algorithms"]}   # other settings use their defaults
         else:
             sel = models or p["advice"]["models"]
             r = {"selected": {m: {pn: ps[1] for pn, ps in MODEL_SPECS[p["task"]][m]["params"].items()} for m in sel},
