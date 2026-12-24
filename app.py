@@ -45,13 +45,19 @@ with st.sidebar:
     text = st.text_area("Describe your dataset / goal", height=130, placeholder="e.g. Hospital records; predict readmission…")
     if up:
         df0 = pd.read_csv(up) if up.name.endswith(".csv") else pd.read_excel(up)
-        target = st.selectbox("Target column", df0.columns, index=len(df0.columns) - 1)
-        task_pref = st.radio("Task", ["Auto", "Classification", "Regression"], horizontal=True)
+        task_pref = st.radio("Task", ["Auto", "Classification", "Regression", "Unsupervised"], horizontal=True)
+        unsupervised = task_pref == "Unsupervised"
+        if unsupervised:
+            target = None
+            st.info("Unsupervised: no target column is used.")
+        else:
+            target = st.selectbox("Target column", df0.columns, index=len(df0.columns) - 1)
         test_size = st.slider("Test split (held out BEFORE any fitting)", 0.1, 0.5, 0.2, 0.05)
         if st.button("🚀 Start pipeline", type="primary"):
             run_dir = tempfile.mkdtemp(prefix="automl_")
             df0.to_pickle(f"{run_dir}/raw.pkl")
             ss.tid, ss.started = str(uuid.uuid4()), True
+            ss.unsupervised = unsupervised
             cfg = {"configurable": {"thread_id": ss.tid}}
             run({"run_dir": run_dir, "user_text": text, "target": target, "task_pref": task_pref,
                  "test_size": test_size, "reports": []})
@@ -139,7 +145,10 @@ def render_form(p):
     elif k == "select":
         st.subheader("🧬 Feature selection / extraction")
         with st.form("sel"):
-            m = st.radio("Method", ["None", "PCA (extraction)", "SelectKBest (selection)", "VarianceThreshold (selection)"])
+            methods = ["None", "PCA (extraction)", "SelectKBest (selection)", "VarianceThreshold (selection)"]
+            if ss.get("unsupervised"):
+                methods.remove("SelectKBest (selection)")  # it scores features against a target
+            m = st.radio("Method", methods)
             var = st.slider("PCA: variance to retain", 0.5, 0.999, 0.95)
             kk = st.number_input("SelectKBest: k", 1, max(1, p["n_features"]), min(10, p["n_features"]))
             th = st.number_input("VarianceThreshold: threshold", 0.0, 10.0, 0.0, step=0.01)
@@ -188,4 +197,4 @@ if ss.started:
     elif not snap.next:
         st.success("Pipeline complete ✅ — grab the export bundle from the Leaderboard section.")
 else:
-    st.info("Upload a dataset, describe it, pick the target column and press **Start pipeline**.")
+    st.info("Upload a dataset, describe it, pick the task (and a target column, unless unsupervised) and press **Start pipeline**.")
