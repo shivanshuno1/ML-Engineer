@@ -52,7 +52,7 @@ with st.sidebar:
             st.info("Unsupervised: no target column is used.")
         else:
             target = st.selectbox("Target column", df0.columns, index=len(df0.columns) - 1)
-        test_size = st.slider("Test split (held out BEFORE any fitting)", 0.1, 0.5, 0.2, 0.05)
+        test_size = 0.2 if unsupervised else st.slider("Test split (held out BEFORE any fitting)", 0.1, 0.5, 0.2, 0.05)
         if st.button("🚀 Start pipeline", type="primary"):
             run_dir = tempfile.mkdtemp(prefix="automl_")
             df0.to_pickle(f"{run_dir}/raw.pkl")
@@ -142,6 +142,21 @@ def render_form(p):
                 run(Command(resume=ans))
             if skip:
                 run(Command(resume={c: "None" for c in ans}))
+    elif k == "cluster":
+        st.subheader("🔍 Clustering Agent")
+        with st.form("cluster"):
+            chosen = st.multiselect("Algorithms", p["algorithms"], default=p["algorithms"])
+            max_k = st.slider("Largest number of clusters to try (KMeans, Agglomerative)", 2, 20, 8)
+            eps = st.number_input("DBSCAN eps (0 = choose automatically)", 0.0, 1000.0, 0.0, 0.1)
+            ms = st.number_input("DBSCAN min_samples", 2, 100, 5)
+            std = st.checkbox("Standardize all features before clustering", value=True)
+            pca = st.checkbox("Reduce with PCA (keep 95% of variance)")
+            if st.form_submit_button("Run clustering", type="primary"):
+                if chosen:
+                    run(Command(resume={"selected": chosen, "max_k": max_k, "eps": eps, "min_samples": int(ms),
+                                        "standardize": std, "pca": pca}))
+                else:
+                    st.warning("Select at least one algorithm.")
     elif k == "select":
         st.subheader("🧬 Feature selection / extraction")
         with st.form("sel"):
