@@ -368,6 +368,7 @@ class S(TypedDict, total=False):
     task: str
     context: str
     imbalance: float
+    id_cols: list
     raw_train_path: str   # raw training split
     raw_test_path: str    # raw test split (never used to fit anything)
     train_f_path: str     # raw training rows after row-level cleaning
@@ -523,6 +524,32 @@ def cv_recipe_score(recipe, task, train_f, t, with_reduce):
 
 
 # ───────────────────────── Agent 1: context + split ─────────────────────────
+def detect_id_columns(df, target):
+    """Columns that identify rows rather than describe them: every value unique, no gaps, and either
+    text (e.g. D1, D2, ...) or a plain 0..n / 1..n integer counter or a column literally named *id*.
+    One-hot encoding such a column lets the model memorise rows instead of learning from the features."""
+    n, ids = len(df), []
+    if n < 5:
+        return ids
+    for c in df.columns:
+        if c == target:
+            continue
+        s = df[c]
+        if s.isna().any() or s.nunique() != n:
+            continue
+        if pd.api.types.is_bool_dtype(s):
+            continue
+        if pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s):
+            ids.append(c)
+        elif pd.api.types.is_integer_dtype(s):
+            steps = s.sort_values().diff().dropna()
+            if (steps == 1).all() or re.search(r"(^|[^a-z])id$", str(c).lower()):
+                ids.append(c)
+    if len(ids) >= df.shape[1] - 1:   # never drop every feature
+        return []
+    return ids
+
+
 def context_agent(s: S):
     out, t = s["run_dir"], s["target"]
     df = rd(f"{out}/raw.pkl")
@@ -541,12 +568,17 @@ def context_agent(s: S):
             if conv.notna().sum() == df[c].notna().sum():
                 df[c] = conv
     df = df.dropna(subset=[t])
+    id_cols = detect_id_columns(df, t)
+    if id_cols:
+        df = df.drop(columns=id_cols)
     task = infer_task(df, t, s.get("task_pref", "Auto"))
     strat = df[t] if task == "classification" and df[t].value_counts().min() >= 2 else None
     tr, te = train_test_split(df, test_size=float(s.get("test_size", 0.2)), random_state=42, stratify=strat)
     raw_tr, raw_te = f"{out}/raw_train.pkl", f"{out}/raw_test.pkl"
     tr.to_pickle(raw_tr); te.to_pickle(raw_te)
     imb, imb_txt = 1.0, ""
+    id_txt = (f"\n\n🆔 **Dropped identifier column(s) {', '.join(f'`{c}`' for c in id_cols)}**: every row has a unique value, so a model "
+              "could only memorise rows from it.") if id_cols else ""
     if task == "classification":
         vc = tr[t].value_counts(); imb = float(vc.max() / vc.min())
         imb_txt = f"\n\nClass balance (train): {dict(vc)} → imbalance ratio **{imb:.1f}**" + (" ⚠ imbalanced" if imb >= 2.5 else "")
@@ -563,9 +595,9 @@ def context_agent(s: S):
     recipe = {"rows": {"dup": False, "cc": False, "drop_cols": [], "removal": {}, "params": {}},
               "params": {"iqr_k": 1.5, "z_thresh": 3.0, "win_pct": 0.05},
               "impute": {}, "cap": {}, "scale": {}, "reduce": {"method": "None"}}
-    return {"task": task, "context": ctx, "imbalance": imb, "raw_train_path": raw_tr, "raw_test_path": raw_te,
+    return {"task": task, "context": ctx, "imbalance": imb, "id_cols": id_cols, "raw_train_path": raw_tr, "raw_test_path": raw_te,
             "train_path": raw_tr, "test_path": raw_te, "recipe": recipe,
-            "reports": [report("Context Agent", "Understanding your dataset & train/test split", ctx + note + imb_txt + split_note)]}
+            "reports": [report("Context Agent", "Understanding your dataset & train/test split", ctx + note + id_txt + imb_txt + split_note)]}
 
 
 # ───────────────────────── Agent 2: EDA (training split) ─────────────────────────
@@ -1036,7 +1068,7 @@ def model_train(s: S):
     Xe, ye = split_xy(rd(s["raw_test_path"]), t, task)      # raw test rows — only ever transformed
     cv = cv_splitter(yr, task, int(ch.get("cv", 5)))
     scoring = scoring_for(task)
-    rows, reports, pipes = [], [], {}
+    rows, reports, pipes, cvs = [], [], {}, {}
     for name, params in ch["selected"].items():
         spec = MODEL_SPECS[task][name]
         est = spec["make"](params)
@@ -1044,6 +1076,8 @@ def model_train(s: S):
             est.set_params(class_weight="balanced")
         pipe = build_pipeline(recipe, task, est)
         lines = [_recipe_txt(recipe), f"**Hyper-parameters:** `{params}`" + (" · class_weight=balanced" if ch.get("balance") and "class_weight" in est.get_params() else "")]
+        if ch.get("balance") and task == "classification" and "class_weight" not in est.get_params():
+            lines.append(f"⚠ Class balancing was requested, but {name} has no `class_weight` option, so it was **not** applied to this model.")
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             if ch.get("tune") and name in TUNE[task]:
@@ -1056,6 +1090,7 @@ def model_train(s: S):
                 sc = cross_val_score(pipe, Xr, yr, cv=cv, scoring=scoring)
                 cv_mean, cv_std = float(sc.mean()), float(sc.std()); pipe.fit(Xr, yr)
         notes = sorted({str(x.message)[:160] for x in w})[:3]
+        cvs[name] = cv_mean
         m = pipe[-1]
         Xtr_t, Xte_t = pipe[:-1].transform(Xr), pipe[:-1].transform(Xe)
         pred = m.predict(Xte_t)
@@ -1178,16 +1213,18 @@ def model_train(s: S):
                               [(f"⬇ {name} fitted pipeline (.joblib)", f"{out}/pipeline_{name}.joblib")]))
     res = pd.DataFrame(rows)
     key = "test_balanced_acc" if task == "classification" else "test_R2"
-    res = res.sort_values(key, ascending=False)
+    res["_cv"] = res["model"].map(cvs)
+    res = res.sort_values("_cv", ascending=False).drop(columns="_cv")   # pick by CV, so the test set stays an unbiased final check
     best = res.iloc[0]["model"]
     meta = {"task": task, "target": t, "features": list(Xr.columns), "best_model": best, "metrics": res.iloc[0].to_dict(),
             "classes": sorted(yr.unique()) if task == "classification" else None}
     zpath = export_zip(f"{out}/export_{best}.zip", pipes[best], recipe, meta)
     summ = ask_llm(f"Task {task}, data nature {s['nature']}. Held-out test results (leak-free, 5-fold CV on train alongside):\n{res.to_string(index=False)}\n"
                    "In <=100 words say which model is best, whether over/under-fitting is visible, and next steps.",
-                   fallback=f"Best model on the held-out test set: **{best}** ({key} = {res.iloc[0][key]}).")
+                   fallback=f"Best model by cross-validation: **{best}** (held-out test {key} = {res.iloc[0][key]}).")
     head = report("ML Algorithm Agent", "Leaderboard & export", summ +
-                  "\n\nTest metrics come from the untouched test split pushed through the fitted pipeline; CV columns come from re-fitting the whole pipeline per fold on the training split.",
+                  "\n\nModels are **ranked by cross-validation on the training split**, so the untouched test split stays an unbiased final check (it is reported, never used to choose). "
+                  "Test metrics come from pushing it through the fitted pipeline; CV columns come from re-fitting the whole pipeline per fold.",
                   tables=[("Model comparison", save_table(res, f"{out}/leaderboard.csv"))],
                   files=[(f"⬇ Export bundle for best model ({best}): pipeline.joblib + pipeline_steps.py + predict.py + train_from_recipe.py + recipe.json", zpath)])
     return {"reports": [head] + reports}

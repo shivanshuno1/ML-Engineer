@@ -3,7 +3,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import joblib, numpy as np, pandas as pd
 from sklearn.datasets import load_breast_cancer, make_classification
 from sklearn.linear_model import LogisticRegression
-from test_pipeline import Imputer, OutlierTreater, ScalerStep, OneHot, build_pipeline
+from agents import Imputer, OutlierTreater, ScalerStep, OneHot, build_pipeline
 from benchmark import run_pipeline
 
 
@@ -49,3 +49,43 @@ def test_plain_fit_matches_pipeline_when_no_scaling():
     lor = LogisticRegression(max_iter=200).fit(tr[["f1", "f2"]], tr["target"].astype(str))
     raw = pd.read_csv(f"{res['run_dir']}/coef_raw_LogisticRegression.csv")
     np.testing.assert_allclose(raw[["f1", "f2"]].values[0], lor.coef_[0], atol=1e-3)
+
+# ───────────── tests for the later improvements ─────────────
+from agents import detect_id_columns
+
+PLAY_TENNIS = pd.DataFrame({
+    "day": [f"D{i}" for i in range(1, 15)],
+    "outlook": ["sunny", "sunny", "overcast", "rain", "rain", "rain", "overcast", "sunny", "sunny", "rain", "sunny", "overcast", "overcast", "rain"],
+    "temperature": ["hot", "hot", "hot", "mild", "cool", "cool", "cool", "mild", "cool", "mild", "mild", "mild", "hot", "mild"],
+    "humidity": ["high", "high", "high", "high", "normal", "normal", "normal", "high", "normal", "normal", "normal", "high", "normal", "high"],
+    "wind": ["weak", "strong", "weak", "weak", "weak", "strong", "strong", "weak", "weak", "weak", "strong", "strong", "weak", "strong"],
+    "play": ["no", "no", "yes", "yes", "yes", "no", "yes", "no", "yes", "yes", "yes", "yes", "yes", "no"],
+})
+
+
+def test_detect_id_columns():
+    assert detect_id_columns(PLAY_TENNIS, "play") == ["day"]
+    num = pd.DataFrame({"row": range(1, 21), "x": np.random.RandomState(0).randn(20), "target": [0, 1] * 10})
+    assert detect_id_columns(num, "target") == ["row"]                       # 1..n counter
+    cont = pd.DataFrame({"x": np.random.RandomState(0).randn(20), "target": [0, 1] * 10})
+    assert detect_id_columns(cont, "target") == []                           # a continuous feature is never an ID
+    only_id = pd.DataFrame({"name": list("abcdefgh"), "target": [0, 1] * 4})
+    assert detect_id_columns(only_id, "target") == []                        # never drop every feature
+
+
+def test_play_tennis_end_to_end_drops_day_and_ranks_by_cv():
+    res = run_pipeline(PLAY_TENNIS, "play", models=["LogisticRegression", "DecisionTree"])
+    assert res["state"]["id_cols"] == ["day"]
+    assert "day" not in pd.read_pickle(res["state"]["train_f_path"]).columns
+    lb = pd.read_csv(f"{res['run_dir']}/leaderboard.csv")
+    cv_means = lb["cv_balanced_acc"].str.split(" ").str[0].astype(float)
+    assert cv_means.iloc[0] == cv_means.max()                                # top row = best CV score, not best test score
+    assert "_cv" not in lb.columns
+
+
+def test_balance_request_warns_when_model_cannot_use_it():
+    d = load_breast_cancer(as_frame=True).frame
+    d = pd.concat([d[d.target == 1], d[d.target == 0].head(40)])             # imbalanced
+    res = run_pipeline(d, "target", models=["KNN"], overrides={"model": {
+        "selected": {"KNN": {"n_neighbors": 5}}, "balance": True, "tune": False, "n_iter": 4, "cv": 3}})
+    assert any("was **not** applied" in r["text"] for r in res["reports"])

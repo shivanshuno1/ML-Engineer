@@ -19,7 +19,7 @@ def run_pipeline(df, target, text="", test_size=0.2, task_pref="Auto", select="N
     g, cfg = build_graph(), {"configurable": {"thread_id": str(uuid.uuid4())}}
     g.invoke({"run_dir": run_dir, "user_text": text, "target": target, "task_pref": task_pref,
               "test_size": test_size, "reports": []}, cfg)
-    while True:
+    for _ in range(50):                      # a run has ~4 questions; never loop forever
         snap = g.get_state(cfg)
         p = next((t.interrupts[0].value for t in snap.tasks if t.interrupts), None)
         if p is None:
@@ -38,6 +38,7 @@ def run_pipeline(df, target, text="", test_size=0.2, task_pref="Auto", select="N
                  "balance": p["advice"]["balance"], "tune": tune, "n_iter": 6, "cv": cv}
         r = overrides.get(k, r)
         g.invoke(Command(resume=r), cfg)
+    raise RuntimeError("pipeline kept asking questions (more than 50 interrupts)")
 
 
 if __name__ == "__main__":
@@ -49,4 +50,8 @@ if __name__ == "__main__":
         res = run_pipeline(d, tgt, text=name, tune=False)
         lb = pd.read_csv(f"{res['run_dir']}/leaderboard.csv").iloc[0].to_dict()
         rows.append({"dataset": name, **lb})
-    print(pd.DataFrame(rows).to_markdown(index=False) if hasattr(pd.DataFrame, "to_markdown") else pd.DataFrame(rows).to_string())
+    table = pd.DataFrame(rows)
+    try:
+        print(table.to_markdown(index=False))
+    except ImportError:            # `tabulate` is optional
+        print(table.to_string(index=False))
